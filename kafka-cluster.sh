@@ -276,6 +276,7 @@ spec:
   config:
     # http://kafka.apache.org/documentation/#topicconfigs
     cleanup.policy: compact
+    min.insync.replicas: "2"
 ---
 apiVersion: kafka.strimzi.io/v1
 kind: KafkaUser
@@ -322,23 +323,26 @@ spec:
         host: "*"
 EOF
 
-# Install ssr-operator (chart 0.0.42 / operator 1.21.0). The StrimziSchemaRegistry
+# Install ssr-operator (chart 0.0.58 / operator 1.26.0). The StrimziSchemaRegistry
 # CRD is served only as strimziregistryoperator.randsw.code/v1beta1: operator
-# 1.21.0 removed the v1alpha1 version. The spec fields used below are unchanged
-# (clientauth, configuration, kafkastoretopic*, schemaregistrygroupid,
-# mastereligibility, replicas, keystoretype, service (type/port/nodeport
-# passthrough) and networkpolicy (allowcrossnamespaceingress)); spec.securehttp
-# and spec.template remain required.
+# 1.21.0 removed the v1alpha1 version. The spec fields used below are supported
+# by the current CRD (securehttp, clientauth, listener, securityprotocol,
+# compatibilitylevel, heapopts, tlssecretname, keystoretype, kafkastoretopic*,
+# schemaregistrygroupid, mastereligibility, replicas, configuration, service
+# and networkpolicy); spec.securehttp and spec.template remain required.
+# Operator 1.26.0 also supports cert-manager REST certificates via
+# spec.certificate, per-ordinal multi-replica HTTPS and storage KafkaTopic
+# validation.
 helm upgrade --install --wait --timeout 35m --atomic --namespace kafka --create-namespace \
   --repo https://randsw.github.io/schema-registry-operator-strimzi/ \
-  --version 0.0.42 ssr-operator ssr-operator
+  --version 0.0.58 ssr-operator ssr-operator
 
 # Helm installs CRDs from the chart's crds/ directory on `install` but never
 # upgrades them on `upgrade`. Apply the pinned CRD explicitly so an existing
 # release still serving the v1alpha1 CRD is switched to the v1beta1 schema
 # before the CR below is created.
 helm show crds ssr-operator --repo https://randsw.github.io/schema-registry-operator-strimzi/ \
-  --version 0.0.42 | kubectl apply --server-side --force-conflicts -f -
+  --version 0.0.58 | kubectl apply --server-side --force-conflicts -f -
 
 cat << EOF | kubectl apply -f -
 apiVersion: strimziregistryoperator.randsw.code/v1beta1
@@ -353,41 +357,49 @@ spec:
   # port 443 -> container port 8085 and the API is served over HTTPS.
   securehttp:         true
   # Mutual TLS on the REST API: clients must present a certificate signed
-  # by the Kafka cluster CA. Only valid together with securehttp: true.
+  # by the Kafka cluster CA. Only valid together with securehttp: true; the
+  # CRD rejects the combination at admission.
   clientauth:         false
   # Name of the listener in the Kafka CR above.
   listener:           "tls"
   securityprotocol:   "SSL"
   compatibilitylevel: "forward"
   heapopts:           "-Xms512M -Xmx512M"
-  # Leave empty to let the operator generate the REST API certificate,
-  # signed by the Kafka cluster CA. When set, it must be a DNS label
-  # (lowercase, no dots) and the secret must hold a JKS/PKCS12 keystore or a
-  # standard kubernetes.io/tls (PEM) pair (see the operator README).
+  # Leave empty to let the operator generate and auto-renew the REST API
+  # certificate (<name>-tls), signed by the Kafka cluster CA. When set, it
+  # must be a DNS label in this namespace and hold a JKS/PKCS12 keystore or a
+  # standard kubernetes.io/tls (PEM) pair; PEM secrets are converted to an
+  # operator-managed derived JKS secret. Mutually exclusive with certificate.
   tlssecretname:      ""
   # Keystore format of a user-provided tlssecretname: JKS (default) or PKCS12.
   # No effect while tlssecretname is empty (the generated keystore is JKS).
   keystoretype:       "JKS"
-  # Storage topic and consumer group used by the Schema Registry. The topic
-  # is created by the KafkaTopic below, so the replication factor only
-  # applies when the topic is auto-created instead.
+  # Storage topic and consumer group used by the Schema Registry. The
+  # KafkaTopic above must keep one partition, cleanup.policy=compact and at
+  # least kafkastoretopicreplicationfactor replicas; the operator validates it
+  # before rendering the Deployment. Deleting the CR never deletes the topic.
+  # The replication factor must not exceed the number of Kafka brokers.
   kafkastoretopic:                   "registry-schemas"
   kafkastoretopicreplicationfactor:  3
   schemaregistrygroupid:             "schema-registry"
   mastereligibility:  true
-  # Number of Schema Registry replicas. Multi-replica requires either
-  # securehttp: false or a user-provided tlssecretname whose certificate
-  # covers the replica addresses; this example runs a single replica.
+  # Number of Schema Registry replicas. Omitting it starts one replica without
+  # pinning the count (manual scaling/HPA is preserved); setting it makes the
+  # CR the source of truth. With securehttp: true and replicas > 1 the operator
+  # uses the per-ordinal HTTPS topology (up to 16 replicas); a shared
+  # tlssecretname is rejected in that mode. This example pins one replica.
   replicas:           1
   # Arbitrary Confluent Schema Registry properties are rendered as
   # SCHEMA_REGISTRY_* environment variables. Operator-managed keys (for
-  # example kafkastore.bootstrap.servers) are ignored with a warning event.
+  # example kafkastore.bootstrap.servers, kafkastore.ssl.*, ssl.keystore.*,
+  # ssl.truststore.*, listeners and host.name) are ignored; each ignored key
+  # emits a ConfigKeyOverridden warning event when the Deployment spec changes.
   configuration:
     access.control.allow.origin: "*"
   # Passed through to the managed Service, e.g. for Prometheus scraping.
-  # type supports ClusterIP (default), NodePort and LoadBalancer (with an
-  # optional nodeport pin). port defaults to 443 for HTTPS and 80 for plain
-  # HTTP REST endpoints.
+  # type supports ClusterIP (default), NodePort and LoadBalancer; nodeport is
+  # only valid with NodePort/LoadBalancer. port defaults to 443 for HTTPS and
+  # 80 for plain HTTP REST endpoints.
   service:
     type: ClusterIP
     port: 443
@@ -396,14 +408,17 @@ spec:
       prometheus.io/port: "8085"
     labels:
       app.kubernetes.io/part-of: kafka-cluster
-  # Creates a NetworkPolicy allowing ingress on the REST API port and egress
-  # to the Kafka bootstrap service (plus DNS via kube-dns).
-  # allowcrossnamespaceingress permits ingress from all namespaces, so the
-  # registry stays reachable through the ingress controller running in a
-  # different namespace.
+  # Creates a NetworkPolicy allowing ingress on the REST API port from this
+  # namespace (or all namespaces with allowcrossnamespaceingress) and egress
+  # to the Kafka bootstrap service plus DNS (port 53). Supported with internal
+  # Kafka listeners only; external listeners are rejected when enabled.
   networkpolicy:
     enabled: true
     allowcrossnamespaceingress: true
+  # Pod template merged with operator-managed settings. The operator adds a
+  # PodDisruptionBudget (<name>-pdb), a preStop hook and secure pod defaults
+  # (non-root, RuntimeDefault seccomp, dropped capabilities); CRD admission
+  # rejects privileged containers, hostNetwork and hostPath volumes.
   template:
     spec:
       containers:
